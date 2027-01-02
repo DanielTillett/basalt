@@ -56,8 +56,10 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
     try:
         if force:
             os.replace(partial, out)
+            return
         elif os.name == "nt":
             os.rename(partial, out)             # Windows refuses to replace an existing destination
+            return
         else:
             try:
                 os.link(partial, out)           # create the destination name only if it is still absent
@@ -65,13 +67,18 @@ def publish_pack(partial: pathlib.Path, out: pathlib.Path, force: bool) -> None:
                 raise
             except OSError:                     # no hard links here, which filesystems report with different errors
                 _claim_and_move(partial, out)
+                return
     except OSError as e:
         # a rename over an existing file can report "exists" too: only a name that is really taken is a refusal
         if isinstance(e, FileExistsError) and not force and os.path.lexists(out):
             partial.unlink(missing_ok=True)
             raise SystemExit(f"convert: {out} exists (use --force to overwrite)") from None
         raise SystemExit(f"convert: cannot publish {out}: {e}; the finished file is kept as {partial}") from e
-    partial.unlink(missing_ok=True)
+    # Only link leaves a staging name. The output is already published.
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError as e:
+        print(f"warning: published {out}, could not remove staging file {partial}: {e}", file=sys.stderr)
 
 
 def _claim_and_move(partial: pathlib.Path, out: pathlib.Path) -> None:

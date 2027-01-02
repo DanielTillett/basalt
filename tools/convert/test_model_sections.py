@@ -2,6 +2,7 @@
 
     python3 -m unittest discover -s tools/convert -p 'test_model_sections.py'"""
 import errno
+import io
 import os
 import sys
 import tempfile
@@ -122,6 +123,26 @@ class PublishPackTest(unittest.TestCase):
         self.assertIn(why, str(e.exception))
         self.assertIn(str(self.partial), str(e.exception))
         self.assertEqual(self.partial.read_bytes(), b"pack")
+
+    def test_cleanup_failure_after_link_reports_success(self):
+        err = io.StringIO()
+        with mock.patch.object(Path, "unlink", side_effect=PermissionError("cleanup denied")), mock.patch("sys.stderr", err):
+            self.publish(link=os.link)
+        self.assertEqual(self.out.read_bytes(), b"pack")
+        self.assertTrue(self.partial.samefile(self.out))
+        self.assertIn("cleanup denied", err.getvalue())
+        self.assertIn(str(self.partial), err.getvalue())
+
+    def test_move_does_not_remove_a_reused_staging_name(self):
+        move = os.replace
+
+        def reuse(partial, out):
+            move(partial, out)
+            partial.write_bytes(b"other")
+
+        self.publish(force=True, replace=reuse)
+        self.assertEqual(self.out.read_bytes(), b"pack")
+        self.assertEqual(self.partial.read_bytes(), b"other")
 
     def test_hard_link_is_the_first_choice(self):
         self.publish(link=os.link, replace=OSError(errno.EIO, "not needed"))
