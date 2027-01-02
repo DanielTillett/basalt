@@ -95,6 +95,7 @@ class Router(RouterQueue, RouterStatus):
         self.created = time.time()
         self.cv = threading.Condition()
         self._vram_lock = threading.Lock()
+        self._vram_reserve = None  # last accepted reserve, inherited by services registered during startup
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
@@ -195,7 +196,9 @@ class Router(RouterQueue, RouterStatus):
             if replicas:
                 self.pools[svc] = replicas
                 self.primary.update((r, svc) for r in replicas)
-            self.engines.extend(self.replicas_for(svc))
+            for replica in self.replicas_for(svc):
+                replica.vram_reserve = self._vram_reserve
+                self.engines.append(replica)
             self.services.append(svc)
             if self._front is None:
                 self._front = svc
@@ -234,7 +237,10 @@ class Router(RouterQueue, RouterStatus):
     def shown(self):
         """The status routes show a swap target, an externally held model, the current model, or the first."""
         with self.cv:
-            target = self.swap["svc"] if self.swap else self.external_sleep or self.current
+            return self._shown_locked()
+
+    def _shown_locked(self):
+        target = self.swap["svc"] if self.swap else self.external_sleep or self.current
         return target or self.front
 
     def limited_context(self, svc) -> int | None:
@@ -618,28 +624,39 @@ class Router(RouterQueue, RouterStatus):
 
     def _dispatch_vram(self, reserve_mib):
         with self.cv:
-            active = self.shown()
-            others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
-        replicas = [r for s in (active, *others) for r in self.replicas_for(s)]
-        for svc in self.engines:
-            if svc not in replicas:
+            active = self._shown_locked()
+            others = [s for s in self.active if s is not active]  # a swap target may still be loading
+            pools = {s: tuple(self.pools[s]) for s in (active, *others) if s in self.pools}
+            replicas = {r for s in (active, *others) for r in pools.get(s, (s,))}
+        result = self._vram_of(active, reserve_mib, pools.get(active))
+        with self.cv:
+            # Include services registered during the call. Later registrations inherit this value in add_service.
+            self._vram_reserve = reserve_mib
+            inactive = [s for s in self.engines if s not in replicas]
+        for svc in inactive:
+            if not hasattr(svc.engine, "vram"):
                 svc.vram_reserve = reserve_mib
-        result = self._vram_of(active, reserve_mib)
+                continue
+            try:
+                svc.vram(reserve_mib)  # supersede any resize still queued when this model was unloaded
+            except (ValueError, EngineDied) as e:
+                print(f"[server] warning: VRAM reserve not applied to {svc.model} ({e})", flush=True)
         if not others:
             return result
         rows = [{"model": active.model, **result}]
         for svc in others:
             try:
-                rows.append({"model": svc.model, **self._vram_of(svc, reserve_mib)})
+                rows.append({"model": svc.model, **self._vram_of(svc, reserve_mib, pools.get(svc))})
             except (ValueError, EngineDied) as e:      # the shown model's answer stands; this one says why it did not apply
                 rows.append({"model": svc.model, "status": "error", "error": str(e)})
         return {**result, "models": rows}
 
-    def _vram_of(self, svc, reserve_mib) -> dict:
+    @staticmethod
+    def _vram_of(svc, reserve_mib, pool) -> dict:
         result = svc.vram(reserve_mib)
-        if svc in self.pools:
+        if pool:
             return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is svc else r.vram(reserve_mib))}
-                                          for r in self.pools[svc]]}
+                                          for r in pool]}
         return result
 
     def trace(self):

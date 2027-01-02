@@ -7,6 +7,7 @@ import json
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 from serve import handler, server, start_checks
@@ -64,6 +65,43 @@ class CoResident(Base):
     def tearDown(self):
         self.printing.stop()
         super().tearDown()
+
+    def check_concurrent_reserves(self, order):
+        self.chat("A")
+        self.chat("B")
+        self.wait_for_idle()
+        entered, blocked, resume = threading.Event(), threading.Event(), threading.Event()
+        lock = self.router._vram_lock
+        resize = self.engines["B"].vram
+
+        def acquire():
+            if not lock.acquire(blocking=False):
+                blocked.set()
+                lock.acquire()
+
+        def pause(reserve):
+            result = resize(reserve)
+            if reserve == 512:
+                entered.set()
+                resume.wait(5)
+            return result
+
+        with mock.patch.object(self.router, "_vram_lock") as guard, mock.patch.object(self.engines["B"], "vram", pause):
+            guard.__enter__.side_effect = acquire
+            guard.__exit__.side_effect = lambda *args: lock.release()
+            with ThreadPoolExecutor(2) as pool:
+                first = pool.submit(self.router.vram, 512)
+                try:
+                    self.assertTrue(entered.wait(5))
+                    second = pool.submit(self.router.vram, 1024)
+                    self.assertTrue(blocked.wait(5))
+                finally:
+                    resume.set()
+                first.result()
+                second.result()
+        self.assertTrue(all(s.vram_reserve == 1024 for s in self.router.engines))
+        self.assertEqual([e for e in self.events if e[0] == "vram"],
+                         [("vram", name, reserve) for reserve in (512, 1024) for name in order])
 
     def loaded(self):
         return [s.model for s in self.router.loaded_models()]
@@ -251,34 +289,64 @@ class Control(CoResident):
         self.assertEqual(sorted(e for e in self.events if e[0] == "vram"), [("vram", "A", 512), ("vram", "B", 512)])
         self.assertEqual(self.svcs["C"].vram_reserve, 512)    # a model loaded later applies it
 
-    def test_concurrent_reserves_agree_across_models(self):
+    def test_vram_reaches_running_model_during_another_load(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.engines["B"].hold_start = True
+        t = self.chat_later("B")
+        try:
+            self.wait_until(lambda: ("start", "B") in self.events)
+            self.router.vram(512)
+            self.assertIn(("vram", "A", 512), self.events)
+        finally:
+            self.engines["B"].gate.set()
+            t.join(10)
+
+    def test_rejected_reserve_leaves_unloaded_models_alone(self):
+        self.chat("A")
+        self.wait_for_idle()
+        self.router.vram(512)
+        with mock.patch.object(self.engines["A"], "vram", side_effect=ValueError("below floor")):
+            with self.assertRaises(ValueError):
+                self.router.vram(0)
+        self.assertEqual([s.vram_reserve for s in self.svcs.values()], [512] * 3)
+
+    def test_late_registration_inherits_reserve(self):
+        self.router.vram(512)
+        a = self.svcs["A"]
+        late = Service(CardEngine(a.tok, "D", self.events), a.tok, a.template, model_name="D")
+        with mock.patch.object(self.router, "registry") as registry:
+            registry.slots = []
+            self.router.add_service(late, 3)
+        self.assertEqual(late.vram_reserve, 512)
+
+    def test_unloaded_model_supersedes_queued_resize(self):
         self.chat("A")
         self.chat("B")
         self.wait_for_idle()
-        first_model = threading.Event()
-        second_done = threading.Event()
-        dispatch = self.router._vram_of
+        a = self.svcs["A"]
+        worker = a._vram_worker
+        resume = threading.Event()
 
-        def interleave(svc, reserve):
-            result = dispatch(svc, reserve)
-            if svc is self.svcs["B"] and reserve == 512:
-                first_model.set()
-                second_done.wait(1)  # let a competing POST finish if it can pass the first one
-            return result
+        def delayed():
+            resume.wait(5)
+            worker()
 
-        with mock.patch.object(self.router, "_vram_of", interleave):
-            first = threading.Thread(target=self.router.vram, args=(512,))
-            first.start()
-            try:
-                self.assertTrue(first_model.wait(5))
-                self.router.vram(1024)
-            finally:
-                second_done.set()
-                first.join(5)
-        self.assertFalse(first.is_alive())
-        self.assertEqual([s.vram_reserve for s in self.svcs.values()], [1024, 1024, 1024])
-        self.assertEqual([e for e in self.events if e[0] == "vram"],
-                         [("vram", "B", 512), ("vram", "A", 512), ("vram", "B", 1024), ("vram", "A", 1024)])
+        with mock.patch.object(a, "_vram_worker", delayed), a.fifo:
+            self.router.vram(512)
+            thread = a.vram_worker
+        try:
+            self.assertEqual(self.router.unload(a), "unloaded")
+            self.router.vram(1024)
+        finally:
+            resume.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(a.vram_reserve, 1024)
+        self.assertIsNone(a.vram_state()["pending"])
+
+    def test_concurrent_reserves_agree_across_models(self):
+        self.check_concurrent_reserves(["B", "A"])
 
     def control_vram(self, reserve):
         c = self.conn()
@@ -424,6 +492,9 @@ class PoolSleep(CoResident):
         replica._sleep_fits = lambda *a, **k: None
         replica.share_model_state(primary)
         return {primary: [primary, replica]}
+
+    def test_concurrent_reserves_agree_across_replicas(self):
+        self.check_concurrent_reserves(["B", "A", "A2"])
 
     def test_a_pool_sleeps_and_wakes_every_replica(self):
         self.chat("A")
