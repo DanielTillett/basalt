@@ -251,6 +251,35 @@ class Control(CoResident):
         self.assertEqual(sorted(e for e in self.events if e[0] == "vram"), [("vram", "A", 512), ("vram", "B", 512)])
         self.assertEqual(self.svcs["C"].vram_reserve, 512)    # a model loaded later applies it
 
+    def test_concurrent_reserves_agree_across_models(self):
+        self.chat("A")
+        self.chat("B")
+        self.wait_for_idle()
+        first_model = threading.Event()
+        second_done = threading.Event()
+        dispatch = self.router._vram_of
+
+        def interleave(svc, reserve):
+            result = dispatch(svc, reserve)
+            if svc is self.svcs["B"] and reserve == 512:
+                first_model.set()
+                second_done.wait(1)  # let a competing POST finish if it can pass the first one
+            return result
+
+        with mock.patch.object(self.router, "_vram_of", interleave):
+            first = threading.Thread(target=self.router.vram, args=(512,))
+            first.start()
+            try:
+                self.assertTrue(first_model.wait(5))
+                self.router.vram(1024)
+            finally:
+                second_done.set()
+                first.join(5)
+        self.assertFalse(first.is_alive())
+        self.assertEqual([s.vram_reserve for s in self.svcs.values()], [1024, 1024, 1024])
+        self.assertEqual([e for e in self.events if e[0] == "vram"],
+                         [("vram", "B", 512), ("vram", "A", 512), ("vram", "B", 1024), ("vram", "A", 1024)])
+
     def control_vram(self, reserve):
         c = self.conn()
         try:

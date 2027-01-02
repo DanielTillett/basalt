@@ -94,6 +94,7 @@ class Router(RouterQueue, RouterStatus):
             self.active[self._front] = None
         self.created = time.time()
         self.cv = threading.Condition()
+        self._vram_lock = threading.Lock()
         self.queue: collections.deque[Turn] = collections.deque()
         self.running = 0                                # granted requests that have not left
         self.swap = None                                # the swap under way: {"svc", "from", "victims", "phase", "since"}
@@ -611,8 +612,13 @@ class Router(RouterQueue, RouterStatus):
     def vram(self, reserve_mib):
         """POST /v1/vram: the reserve is the machine's, so every loaded model applies it, and a model loaded later too.
         The answer is the shown model's; with several loaded, `models` has each one's."""
-        active = self.shown()
+        # Keep the same POST order on every model and replica, without holding cv across engine calls.
+        with self._vram_lock:
+            return self._dispatch_vram(reserve_mib)
+
+    def _dispatch_vram(self, reserve_mib):
         with self.cv:
+            active = self.shown()
             others = [s for s in self.active if s is not active] if len(self.active) > 1 else []
         replicas = [r for s in (active, *others) for r in self.replicas_for(s)]
         for svc in self.engines:
