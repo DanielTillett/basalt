@@ -435,6 +435,58 @@ class ModelFileAppendUndoTest(unittest.TestCase):
         w.add_bytes("meta", meta)
         w.close()
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux file size limit")
+    def test_append_write_limit_restores_original_size(self):
+        import resource
+        import signal
+        import model_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src = t / "model.basalt", t / "extra"
+            self._make_pack(pack, b"weights", b"old")
+            before = pack.read_bytes()
+            src.write_bytes(b"extra")
+            limit = model_file._align(model_file._align(len(before)) + src.stat().st_size) + 1
+            old = resource.getrlimit(resource.RLIMIT_FSIZE)
+            handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            try:
+                resource.setrlimit(resource.RLIMIT_FSIZE, (limit, old[1]))
+                with self.assertRaises(OSError):
+                    append_section(str(pack), "extra", str(src), b"new", str(t / "undo"))
+            finally:
+                resource.setrlimit(resource.RLIMIT_FSIZE, old)
+                signal.signal(signal.SIGXFSZ, handler)
+            self.assertEqual(pack.stat().st_size, len(before))
+            self.assertEqual(pack.read_bytes(), before)
+            append_section(str(pack), "extra", str(src), b"new", str(t / "retry"))
+            self.assertTrue(ModelFile(str(pack)).verify("extra"))
+
+    def test_append_cleanup_failure_keeps_committed_pack_and_undo(self):
+        import model_file
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            pack, src, undo = t / "model.basalt", t / "extra", t / "undo"
+            self._make_pack(pack, b"weights", b"old")
+            before = pack.read_bytes()
+            src.write_bytes(b"extra")
+            zeros = model_file._write_zeros
+
+            def fail_cleanup(f, n):
+                if n == len(b"old"):
+                    f.write(b"\0")
+                    raise OSError("cleanup interrupted")
+                zeros(f, n)
+
+            with mock.patch.object(model_file, "_write_zeros", fail_cleanup), mock.patch("sys.stderr") as err:
+                append_section(str(pack), "extra", str(src), b"new", str(undo))
+            self.assertIn("append committed", str(err.write.call_args_list))
+            self.assertIn("cleanup interrupted", str(err.write.call_args_list))
+            self.assertEqual(ModelFile(str(pack)).read("meta"), b"new")
+            self.assertEqual(ModelFile(str(pack)).read("extra"), b"extra")
+            undo_append(str(pack), str(undo))
+            self.assertEqual(pack.read_bytes(), before)
+
     def test_append_mid_copy_failure_truncates_and_stays_appendable(self):
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

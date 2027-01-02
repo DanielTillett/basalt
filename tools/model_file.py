@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 import uuid
 
 MAGIC = b"BASALTMF"
@@ -206,7 +207,7 @@ def _sync(f) -> None:
 def _write_zeros(f, n: int) -> None:
     while n > 0:
         k = min(COPY_CHUNK, n)
-        f.write(b"\0" * k)
+        _write_all(f, b"\0" * k)
         n -= k
 
 
@@ -221,8 +222,9 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
         raise ValueError(f"{path}: cannot add a section named {name}")
     if not os.path.isfile(src):
         raise FileNotFoundError(src)
-    with open(path, "r+b") as f:
-        head = f.read(HEADER_BYTES)
+    # A buffered truncate can retry a failed flush before restoring the size.
+    with open(path, "r+b", buffering=0) as f:
+        head = _read_at(f, 0, HEADER_BYTES)
         magic, version, n, file_bytes, _part, _extra, _, _pid = HEADER.unpack_from(head, 0)
         if n + 1 > MAX_SECTIONS:
             raise ValueError(f"{path}: the section table is full")
@@ -239,7 +241,6 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             u.write(m.read("meta"))
             _sync(u)
 
-        committed = False
         header_touched = False
         try:
             off = _align(file_bytes)
@@ -250,11 +251,11 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             with open(src, "rb") as s:
                 while b := s.read(COPY_CHUNK):
                     h.update(b)
-                    f.write(b)
+                    _write_all(f, b)
                     size += len(b)
             meta_off = _align(off + size)
             _write_zeros(f, meta_off - (off + size))
-            f.write(new_meta)
+            _write_all(f, new_meta)
             end = meta_off + len(new_meta)
             _sync(f)
 
@@ -264,24 +265,30 @@ def append_section(path: str, name: str, src: str, new_meta: bytes, undo_dir: st
             new_head = build_header(0, 0, b"\0" * 32, end, table, version=version)
             header_touched = True
             f.seek(0)
-            f.write(new_head)
+            _write_all(f, new_head)
             _sync(f)
-            committed = True
         except BaseException:
-            if not committed:
-                try:
-                    if header_touched:
-                        f.seek(0)
-                        f.write(head)
-                    f.truncate(file_bytes)
-                    _sync(f)
-                except OSError:
-                    pass
+            try:
+                if header_touched:
+                    f.seek(0)
+                    _write_all(f, head)
+                f.truncate(file_bytes)
+                _sync(f)
+            except OSError as rollback:
+                raise OSError(f"{path}: append rollback failed: {rollback}; undo directory: {undo_dir}") from rollback
             raise
 
-        f.seek(old_off)
-        _write_zeros(f, old_size)
-        _sync(f)
+        # The durable header already points at the new metadata. A cleanup
+        # failure (including an error on close) must not invite a retry.
+        try:
+            try:
+                f.seek(old_off)
+                _write_zeros(f, old_size)
+                _sync(f)
+            finally:
+                f.close()
+        except OSError as e:
+            print(f"warning: {path}: append committed, old metadata may remain in unused space: {e}", file=sys.stderr)
 
 
 def undo_append(path: str, undo_dir: str) -> None:
